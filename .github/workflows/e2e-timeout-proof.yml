@@ -1,0 +1,287 @@
+name: E2E timeout proof
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Sandbox PR number
+        required: true
+        type: string
+      ref:
+        description: Branch under test
+        required: true
+        type: string
+permissions: {}
+jobs:
+  timeout:
+    name: Model timeout fails loudly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Inject a slow model endpoint and run the real CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -u
+          python - <<'PY'
+          import http.server, os, sys, threading, time
+          sys.path.insert(0, ".github/scripts")
+          import review_pr
+
+          class Slow(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                  time.sleep(30)
+                  body = b"{}"
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          review_pr.GEMINI_API_BASE = f"http://127.0.0.1:{server.server_address[1]}/v1beta"
+          review_pr._model_timeout_seconds = lambda *args, **kwargs: 2
+          code = review_pr.run([
+              "--repo", "ox-hrs/wardrobe-agent-review-e2e",
+              "--default-branch", "master",
+              "--maintainers-team", "",
+              "--pr", os.environ["PR"],
+              "--model", "gemini-4-argon",
+              "--fallback-models", "",
+              "--out", "/tmp/review-plan.json",
+          ])
+          print(f"EXIT_CODE={code}")
+          sys.exit(code)
+          PY
+  budget:
+    name: Runtime budget beats job cancellation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Run with a 3s runtime budget against a 30s endpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -u
+          python - <<'PY'
+          import http.server, os, sys, threading, time
+          sys.path.insert(0, ".github/scripts")
+          import review_pr
+
+          class Slow(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                  time.sleep(30)
+                  body = b"{}"
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          review_pr.GEMINI_API_BASE = f"http://127.0.0.1:{server.server_address[1]}/v1beta"
+          code = review_pr.run([
+              "--repo", "ox-hrs/wardrobe-agent-review-e2e",
+              "--default-branch", "master",
+              "--maintainers-team", "",
+              "--pr", os.environ["PR"],
+              "--model", "gemini-4-argon",
+              "--fallback-models", "",
+              "--runtime-budget-seconds", "3",
+              "--out", "/tmp/review-plan.json",
+          ])
+          print(f"EXIT_CODE={code}")
+          sys.exit(code)
+          PY
+  normal:
+    name: Normal response posts the review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_action: ${{ steps.plan.outputs.has_action }}
+      action: ${{ steps.plan.outputs.action }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Run the real CLI against a normal stub response
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/plan"
+          python - <<'PY'
+          import http.server, json, os, sys, threading
+          sys.path.insert(0, ".github/scripts")
+          import review_pr
+
+          body = json.dumps({
+              "candidates": [{"content": {"parts": [
+                  {"text": json.dumps({"findings": []})}
+              ]}}],
+          }).encode()
+
+          class Fast(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fast)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          review_pr.GEMINI_API_BASE = f"http://127.0.0.1:{server.server_address[1]}/v1beta"
+          out = os.path.join(os.environ["RUNNER_TEMP"], "plan", "review-plan.json")
+          code = review_pr.run([
+              "--repo", "ox-hrs/wardrobe-agent-review-e2e",
+              "--default-branch", "master",
+              "--maintainers-team", "",
+              "--pr", os.environ["PR"],
+              "--model", "gemini-4-argon",
+              "--fallback-models", "",
+              "--out", out,
+          ])
+          print(f"EXIT_CODE={code}")
+          with open(out, encoding="utf-8") as handle:
+              print(handle.read())
+          sys.exit(code)
+          PY
+          python - <<'PY'
+          import json, os
+          plan = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "plan", "review-plan.json"), encoding="utf-8"))
+          print(f"has_action={'true' if plan['action'] in ('clean_handoff', 'post_findings') else 'false'}")
+          print(f"action={plan['action']}")
+          PY
+          PLAN="$RUNNER_TEMP/plan/review-plan.json" python -c "import json,os; p=json.load(open(os.environ['PLAN'])); open(os.environ['GITHUB_OUTPUT'],'a').write(('has_action=%s\\naction=%s\\n') % ('true' if p['action'] in ('clean_handoff','post_findings') else 'false', p['action']))"
+      - name: Upload review plan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: review-plan
+          path: ${{ runner.temp }}/plan/review-plan.json
+          if-no-files-found: error
+  post:
+    name: Post Review and Route Maintainers
+    needs: normal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+    - name: Download review plan artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: review-plan
+        path: ${{ runner.temp }}/plan
+    - name: Apply review, labels, and maintainer handoff
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+      env:
+        PLAN_PATH: ${{ runner.temp }}/plan/review-plan.json
+        ALLOWED_TEAM: ${{ vars.EGM_MAINTAINERS_TEAM }}
+        FALLBACK_TOKEN: ${{ github.token }}
+      with:
+        github-token: ${{ secrets.EGM_TRIAGE_BOT_TOKEN || github.token }}
+        script: "const fs = require(\"node:fs\");\nconst plan = JSON.parse(fs.readFileSync(process.env.PLAN_PATH,\
+          \ \"utf8\"));\nif (![\"clean_handoff\", \"post_findings\"].includes(plan.action))\
+          \ {\n  core.info(`No action required for plan action=${plan.action}`);\n\
+          \  return;\n}\n\nconst { owner, repo } = context.repo;\nconst prNumber =\
+          \ Number(plan.pr_number);\nif (!Number.isInteger(prNumber) || prNumber <=\
+          \ 0) {\n  core.setFailed(`Invalid PR number in review plan: ${plan.pr_number}`);\n\
+          \  return;\n}\n\nlet client = github;\nlet pr;\ntry {\n  ({ data: pr } =\
+          \ await client.rest.pulls.get({\n    owner,\n    repo,\n    pull_number:\
+          \ prNumber\n  }));\n} catch (error) {\n  if (error.status === 401 && process.env.FALLBACK_TOKEN\
+          \ && typeof getOctokit === \"function\") {\n    core.warning(\n      \"\
+          EGM_TRIAGE_BOT_TOKEN returned HTTP 401 (expired or revoked); falling back\
+          \ to GITHUB_TOKEN.\"\n    );\n    client = getOctokit(process.env.FALLBACK_TOKEN);\n\
+          \    ({ data: pr } = await client.rest.pulls.get({\n      owner,\n     \
+          \ repo,\n      pull_number: prNumber\n    }));\n  } else {\n    throw error;\n\
+          \  }\n}\nif (pr.state !== \"open\") {\n  core.info(`Skipping PR #${prNumber}:\
+          \ state is ${pr.state}`);\n  return;\n}\nif (plan.head_sha && pr.head.sha\
+          \ !== plan.head_sha) {\n  core.info(`Skipping stale plan for ${plan.head_sha};\
+          \ PR head is now ${pr.head.sha}`);\n  return;\n}\nif (!plan.force_manual\
+          \ && /^[0-9a-f]{7,40}$/i.test(String(plan.head_sha || \"\")) && typeof client.rest.pulls.listReviews\
+          \ === \"function\") {\n  const existingReviews = typeof client.paginate\
+          \ === \"function\"\n    ? await client.paginate(client.rest.pulls.listReviews,\
+          \ { owner, repo, pull_number: prNumber, per_page: 100 })\n    : (await client.rest.pulls.listReviews({\
+          \ owner, repo, pull_number: prNumber, per_page: 100 })).data;\n  const shaMarkerRe\
+          \ = new RegExp(`<!--\\\\s*(?:egm-triage-review|egm-triage-bot):sha=${plan.head_sha}\\\
+          \\s*-->`);\n  if (existingReviews.some(r => shaMarkerRe.test(String(r.body\
+          \ || \"\")))) {\n    core.info(`Skipping duplicate post for ${plan.head_sha}:\
+          \ SHA review marker already present.`);\n    return;\n  }\n}\n\nconst formatFallbackBullet\
+          \ = comment => {\n  const normalized = String(comment.body || \"\")\n  \
+          \  .replace(/```suggestion\\b/g, \"```\")\n    .split(\"\\n\")\n    .map((line,\
+          \ idx) => (idx === 0 ? line : `  ${line}`))\n    .join(\"\\n\");\n  const\
+          \ anchor = comment.line ? `${comment.path}:${comment.line}` : comment.path;\n\
+          \  return `- \\`${anchor}\\` ${normalized}`;\n};\n\nconst payload = plan.review_payload\
+          \ || {};\nif (payload.body) {\n  const reviewRequest = {\n    owner,\n \
+          \   repo,\n    pull_number: prNumber,\n    commit_id: payload.commit_id\
+          \ || pr.head.sha,\n    event: \"COMMENT\",\n    body: payload.body,\n  \
+          \  comments: Array.isArray(payload.comments) ? payload.comments : []\n \
+          \ };\n  try {\n    await client.rest.pulls.createReview(reviewRequest);\n\
+          \  } catch (error) {\n    if (error.status === 422 && reviewRequest.comments.length\
+          \ > 0) {\n      core.warning(`Inline review anchors rejected (422); retrying\
+          \ as summary comment: ${error.message}`);\n      const fallbackLines = reviewRequest.comments.map(formatFallbackBullet);\n\
+          \      await client.rest.pulls.createReview({\n        ...reviewRequest,\n\
+          \        body: `${reviewRequest.body}\\n${fallbackLines.join(\"\\n\")}`,\n\
+          \        comments: []\n      });\n    } else {\n      throw error;\n   \
+          \ }\n  }\n}\n\nconst allowedLabels = new Set([\"triage: passed\"]);\nconst\
+          \ addLabels = (plan.add_labels || []).filter(label => allowedLabels.has(label));\n\
+          if (addLabels.length > 0) {\n  await client.rest.issues.addLabels({\n  \
+          \  owner,\n    repo,\n    issue_number: prNumber,\n    labels: addLabels\n\
+          \  });\n}\n\nconst removeLabels = (plan.remove_labels || []).filter(label\
+          \ => allowedLabels.has(label));\nfor (const label of removeLabels) {\n \
+          \ await client.rest.issues.removeLabel({\n    owner,\n    repo,\n    issue_number:\
+          \ prNumber,\n    name: label\n  }).catch(error => {\n    if (error.status\
+          \ !== 404) throw error;\n  });\n}\n\nconst allowedTeams = new Set([process.env.ALLOWED_TEAM\
+          \ || \"egm-maintainers\"].filter(Boolean));\nconst teamReviewers = (plan.team_reviewers\
+          \ || []).filter(team => allowedTeams.has(team));\nif (teamReviewers.length\
+          \ > 0) {\n  try {\n    await client.rest.pulls.requestReviewers({\n    \
+          \  owner,\n      repo,\n      pull_number: prNumber,\n      team_reviewers:\
+          \ teamReviewers\n    });\n  } catch (error) {\n    core.warning(\n     \
+          \ `Could not request team reviewers (${teamReviewers.join(\", \")}): ${error.message}.\
+          \ ` +\n      \"Configure or rotate secrets.EGM_TRIAGE_BOT_TOKEN with Pull\
+          \ requests: Read/Write to enable team review delegation.\"\n    );\n  }\n\
+          }\n"

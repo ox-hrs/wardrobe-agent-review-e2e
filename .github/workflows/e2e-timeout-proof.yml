@@ -31,6 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
+          GEMINI_API_KEY: stub-timeout-key
         run: |
           set -u
           python - <<'PY'
@@ -86,6 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
+          GEMINI_API_KEY: stub-timeout-key
         run: |
           set -u
           python - <<'PY'
@@ -145,6 +147,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
+          GEMINI_API_KEY: stub-timeout-key
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -u

@@ -1,0 +1,42 @@
+name: PR review selftest
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+      - ".gemini/**"
+      - "tests/**"
+  push:
+    branches: [master]
+    paths:
+      - ".github/**"
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: "Checklist self-check and vendoring verify"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Set up Python 3.12"
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: "Run checklist self-check"
+        run: python tests/test_pr_review_checklist.py
+
+      - name: "Run review timeout self-check"
+        run: python tests/test_review_pr_timeout.py
+
+      - name: "Verify vendored EGM script matches upstream pin"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/sync_egm_upstream.py

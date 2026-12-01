@@ -1223,6 +1223,24 @@ Return ONLY valid JSON:
 """
 
 
+_REVIEW_BUDGET_SECONDS = 0.0
+_REVIEW_DEADLINE: float | None = None
+
+
+class ReviewTimeoutError(RuntimeError):
+  """Raised when review calls time out or the run outlives its runtime budget."""
+
+
+def _set_review_budget(seconds: float) -> None:
+  global _REVIEW_BUDGET_SECONDS, _REVIEW_DEADLINE
+  _REVIEW_BUDGET_SECONDS = float(seconds)
+  _REVIEW_DEADLINE = (
+      time.monotonic() + _REVIEW_BUDGET_SECONDS
+      if _REVIEW_BUDGET_SECONDS > 0
+      else None
+  )
+
+
 def _retry_delay_seconds(
     attempt: int, headers: Mapping[str, str] | None = None
 ) -> float:
@@ -1238,17 +1256,27 @@ def _urlopen_json_with_retry(
     *,
     timeout: int,
     max_attempts: int = 3,
+    describe: str = "",
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Any, dict[str, str]]:
   """Executes an HTTP JSON request with bounded retry on transient failures."""
-  last_exc: Exception | None = None
+  label = f" ({describe})" if describe else ""
   for attempt in range(max_attempts):
+    attempt_timeout = float(timeout)
+    if _REVIEW_DEADLINE is not None:
+      remaining = _REVIEW_DEADLINE - time.monotonic()
+      if remaining <= 0:
+        raise ReviewTimeoutError(
+            f"Review runtime budget of {_REVIEW_BUDGET_SECONDS:g}s exhausted "
+            f"before attempt {attempt + 1}/{max_attempts} of "
+            f"{req.get_method()} {req.full_url}{label}"
+        )
+      attempt_timeout = min(attempt_timeout, max(0.1, remaining))
     try:
-      with urllib.request.urlopen(req, timeout=timeout) as resp:
+      with urllib.request.urlopen(req, timeout=attempt_timeout) as resp:
         body = resp.read().decode("utf-8")
         return json.loads(body), dict(resp.headers.items())
     except urllib.error.HTTPError as exc:
-      last_exc = exc
       err_headers = dict(exc.headers.items()) if exc.headers else {}
       if exc.code in RETRYABLE_HTTP_STATUSES and attempt + 1 < max_attempts:
         sleep_fn(_retry_delay_seconds(attempt, err_headers))
@@ -1259,18 +1287,26 @@ def _urlopen_json_with_retry(
       except Exception:  # noqa: BLE001
         detail = ""
       raise RuntimeError(
-          f"HTTP {exc.code} from {req.get_method()} {req.full_url}: {detail}"
+          f"HTTP {exc.code} from {req.get_method()} {req.full_url}{label} "
+          f"after {attempt + 1} attempt(s): {detail}"
       ) from exc
     except (urllib.error.URLError, TimeoutError) as exc:
-      last_exc = exc
       if attempt + 1 < max_attempts:
         sleep_fn(_retry_delay_seconds(attempt))
         continue
       reason = getattr(exc, "reason", exc)
-      raise RuntimeError(
-          f"Network error calling {req.full_url}: {reason}"
+      timed_out = (
+          isinstance(exc, TimeoutError)
+          or isinstance(getattr(exc, "reason", None), TimeoutError)
+          or "timed out" in str(reason).lower()
+      )
+      error_class = ReviewTimeoutError if timed_out else RuntimeError
+      kind = "Timeout" if timed_out else "Network error"
+      raise error_class(
+          f"{kind} calling {req.get_method()} {req.full_url}{label} after "
+          f"{attempt + 1} attempt(s) of {attempt_timeout:g}s: {reason}"
       ) from exc
-  raise RuntimeError(f"Request failed after {max_attempts} attempts: {last_exc}")
+  raise RuntimeError(f"Request failed after {max_attempts} attempts")
 
 
 def _github_request_json(
@@ -1410,7 +1446,11 @@ def call_gemini_json(
       method="POST",
   )
   raw, _ = _urlopen_json_with_retry(
-      req, timeout=timeout, max_attempts=max_attempts, sleep_fn=sleep_fn
+      req,
+      timeout=timeout,
+      max_attempts=max_attempts,
+      describe=f"model {model}",
+      sleep_fn=sleep_fn,
   )
   candidates = raw.get("candidates") or []
   if not candidates:
@@ -1766,7 +1806,14 @@ def main(argv: Sequence[str] | None = None) -> int:
       action="store_true",
       help="Require the canonical PR template headings before reviewing.",
   )
+  parser.add_argument(
+      "--runtime-budget-seconds",
+      type=int,
+      default=0,
+      help="Exit non-zero before this many seconds elapse (0 disables).",
+  )
   args = parser.parse_args(argv)
+  _set_review_budget(args.runtime_budget_seconds)
 
   github_token = os.environ.get("GH_TOKEN", "").strip()
   if not github_token:
@@ -1810,5 +1857,13 @@ def main(argv: Sequence[str] | None = None) -> int:
   return 0
 
 
+def run(argv: Sequence[str] | None = None) -> int:
+  try:
+    return main(argv)
+  except ReviewTimeoutError as exc:
+    sys.stderr.write(f"REVIEW TIMED OUT: {exc}\nexit code 2\n")
+    return 2
+
+
 if __name__ == "__main__":
-  raise SystemExit(main())
+  raise SystemExit(run())
